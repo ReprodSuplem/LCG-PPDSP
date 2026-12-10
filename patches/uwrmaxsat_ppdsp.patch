@@ -1,0 +1,1421 @@
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/Main.cc uwrmaxsat/Main.cc
+--- uwrmaxsat/Main.cc	2024-05-27 10:23:16.000000000 +0900
++++ uwrmaxsat/Main.cc	2026-12-08 14:38:05.000000000 +0900
+@@ -39,6 +39,7 @@
+ #include "PbParser.h"
+ #include "FEnv.h"
+ #include "Main_utils.h"
++#include "PPDSP_utils.h" // PPDSP
+ 
+ #ifdef MAXPRE
+ #include "preprocessorinterface.hpp"
+@@ -58,6 +59,42 @@
+   try {
+     setOptions(argc, argv);
+     pb_solver = new MsSolver(true, opt_preprocess);
++
++    // ================= PPDSP: read meta file (.meta) =================
++    if (opt_ppdsp_meta != NULL) {
++        std::cout << "[UWrMaxSAT] meta file: " << opt_ppdsp_meta << std::endl;
++
++        ppdsp_instance = new PPDSP_Instance();
++
++        if (!loadPPDSPInstance(opt_ppdsp_meta, *ppdsp_instance)) {
++            std::cerr << "[UWrMaxSAT] Failed to load PPDSP meta from "
++                      << opt_ppdsp_meta << std::endl;
++            exit(1);
++        }
++
++        // Mapping varID -> (x/y, t, o/d, r)
++        PPDSP_utils::buildVarIndexMap(ppdsp_instance);
++        std::cout << "[UWrMaxSAT] meta loaded OK." << std::endl;
++    }
++    // ================= PPDSP: read meta file end =================
++
++    // ================= PPDSP: read assumptions file (.asp) =================
++    if (opt_ppdsp_assume != NULL){
++        Minisat::vec<Minisat::Lit> tmp;
++        int maxVar = (ppdsp_instance != NULL ?
++                    ppdsp_instance->getLastYVarID() :
++                    pb_solver->nVars());
++        if (!loadAssumptionLits(opt_ppdsp_assume, tmp, maxVar)){
++            std::cerr << "[UWrMaxSAT] Failed to load assumptions from "
++                    << opt_ppdsp_assume << std::endl;
++            exit(1);
++        }
++        pb_solver->ppdsp_assumps.clear();
++        for (int i=0; i<tmp.size(); i++)
++            pb_solver->ppdsp_assumps.push(tmp[i]);
++    }
++    // ================= PPDSP assumptions end =================
++
+     signal(SIGINT , SIGINT_handler);
+     signal(SIGTERM, SIGTERM_handler);
+ 
+@@ -88,6 +125,26 @@
+         if (opt_verbosity >= 1) reportf("Parsing MaxSAT file...\n");
+         parse_WCNF_file(opt_input, *pb_solver);
+         if (opt_convert == ct_Undef) opt_convert = ct_Sorters;
++
++        /* Do NOT use backbone branching (not good)
++        // PPDSP: backbone branching - only allow xVar & yVar to be decision variables
++        if (opt_ppdsp_lastY > 0) {
++            int limit = opt_ppdsp_lastY; 
++            int nVars = pb_solver->sat_solver.nVars();
++            int disabled_count = 0;
++            
++            for (int v = 0; v < nVars; v++) {
++                // When varID: v+1 > lastY
++                if (v >= limit) {
++                    pb_solver->sat_solver.setDecisionVar(v, false); 
++                    disabled_count++;
++                }
++            }
++            if (opt_verbosity >= 1)
++                reportf("[UWrMaxSAT] Backbone branching active. Decision disabled on %d auxiliary vars (ID > %d).\n", disabled_count, limit);
++        }
++        */
++
+         if (opt_maxsat_msu) {
+             if (opt_seq_thres < 0) opt_seq_thres = 4;
+             pb_solver->maxsat_solve(convert(opt_command));
+@@ -159,5 +216,8 @@
+   if (opt_scip_parallel)
+ 	  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+ #endif
++  // [PPDSP-FIX] wall-clock solve time, same origin as the time limit and [Elapsed time]
++  // (printed here because std::_Exit skips atexit handlers)
++  printf("c [PPDSP-WALL] %.3f s\n", PPDSP_elapsed()); fflush(stdout);
+   std::_Exit(exit_code); // (faster than "return", which will invoke the destructor for 'PbSolver')
+ }
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/Main.h uwrmaxsat/Main.h
+--- uwrmaxsat/Main.h	2024-05-27 10:23:16.000000000 +0900
++++ uwrmaxsat/Main.h	2026-12-08 14:38:05.000000000 +0900
+@@ -26,6 +26,7 @@
+ 
+ #include "Int.h"
+ #include "PbSolver.h"
++#include "PPDSP_utils.h"
+ 
+ #ifdef USE_SCIP
+ #include <mutex>
+@@ -74,6 +75,8 @@
+ 
+ extern bool     opt_reuse_sorters;
+ 
++extern PPDSP_Instance* ppdsp_instance; // PPDSP instance
++
+ // -- files:
+ extern char*    opt_input;
+ extern char*    opt_result;
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/Main_utils.cc uwrmaxsat/Main_utils.cc
+--- uwrmaxsat/Main_utils.cc	2024-05-27 10:23:16.000000000 +0900
++++ uwrmaxsat/Main_utils.cc	2026-12-08 14:38:05.000000000 +0900
+@@ -36,6 +36,7 @@
+ #include "PbParser.h"
+ #include "FEnv.h"
+ #include "Main_utils.h"
++#include "PPDSP_utils.h"
+ 
+ #ifdef MAXPRE
+ #include "preprocessorinterface.hpp"
+@@ -60,6 +61,12 @@
+ bool     opt_try       = false;     // (hidden option -- if set, then "try" to parse, but don't output "s UNKNOWN" if you fail, instead exit with error code 5)
+ int      opt_output_top    = -1;
+ 
++const char* opt_ppdsp_meta = NULL; // PPDSP meta file
++PPDSP_Instance* ppdsp_instance = NULL; // PPDSP instance
++int opt_ppdsp_lastY = -1; // Last y variable ID in PPDSP
++const char* opt_ppdsp_assume = NULL; // PPDSP assumptions file
++const char* opt_ppdsp_cut_type = "path"; // PPDSP path-based cut default
++
+ bool     opt_preprocess    = true;
+ ConvertT opt_convert       = ct_Undef;
+ ConvertT opt_convert_goal  = ct_Undef;
+@@ -220,10 +227,13 @@
+                 for (int i = 0; i < S.declared_n_vars; i++)
+                     putchar(S.best_model[i]? '1' : '0');
+             } else {
++                int lastY = opt_ppdsp_lastY; // Last y variable ID in PPDSP
+                 printf("v");
+-                for (int i = 0; i < S.best_model.size(); i++)
+-                    if (S.index2name[i][0] != '#')
+-                        printf(" %s%s", S.best_model[i]?"":"-", S.index2name[i]);
++                for (int i = 0; i < S.best_model.size(); i++){
++                    int varID = i + 1;
++                    if (varID > lastY) continue;
++                    if (S.best_model[i]) printf(" %d", varID);
++                }
+             }
+         }
+         printf("\n");
+@@ -536,6 +546,12 @@
+                                                             opt_unsat_conflicts = opt_unsat_cpu * 100;
+             //(end)
+ 
++            else if (strncmp(arg, "-ppdsp=", strlen("-ppdsp=")) == 0) opt_ppdsp_meta = arg + strlen("-ppdsp="); // PPDSP meta file
++            else if (strncmp(arg, "-ppdsp-lastY=", strlen("-ppdsp-lastY=")) == 0) opt_ppdsp_lastY = atoi(arg + strlen("-ppdsp-lastY=")); // Last y variable ID in PPDSP
++            else if (strncmp(arg, "-ppdsp-assume=", strlen("-ppdsp-assume=")) == 0) opt_ppdsp_assume = arg + strlen("-ppdsp-assume="); // PPDSP assumptions file
++            else if (strncmp(arg, "-ppdsp-time=", strlen("-ppdsp-time=")) == 0) PPDSP_setTimeLimit(atoi(arg + strlen("-ppdsp-time="))); // PPDSP time limit
++            else if (strncmp(arg, "-ppdsp-cut-type=", strlen("-ppdsp-cut-type=")) == 0) opt_ppdsp_cut_type = arg + strlen("-ppdsp-cut-type="); // PPDSP capacity cut type
++
+             else if (oneof(arg, "1,first"   )) opt_command = cmd_FirstSolution;
+             else if (oneof(arg, "A,all"     )) opt_command = cmd_AllSolutions;
+ 
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/Main_utils.h uwrmaxsat/Main_utils.h
+--- uwrmaxsat/Main_utils.h	2024-05-27 10:23:16.000000000 +0900
++++ uwrmaxsat/Main_utils.h	2026-12-08 14:38:05.000000000 +0900
+@@ -54,6 +54,11 @@
+ 
+ extern MsSolver *pb_solver;
+ 
++extern const char* opt_ppdsp_meta; // PPDSP meta file
++extern int opt_ppdsp_lastY; // Last y variable ID in PPDSP
++extern const char* opt_ppdsp_assume; // PPDSP assumptions file
++extern const char* opt_ppdsp_cut_type; // PPDSP capacity cut type (path/order)
++
+ void reportf(const char* format, ...);
+ void SIGINT_handler(int /*signum*/);
+ void SIGTERM_handler(int signum);
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/Makefile uwrmaxsat/Makefile
+--- uwrmaxsat/Makefile	2024-05-27 10:23:16.000000000 +0900
++++ uwrmaxsat/Makefile	2026-12-08 14:38:05.000000000 +0900
+@@ -24,7 +24,7 @@
+     ifeq ($(OS),Windows_NT)
+ 	LDFLAGS_STATIC=
+     else
+-        LDFLAG_STATIC = --static
++        LDFLAG_STATIC =
+     endif
+ endif
+ 
+@@ -48,6 +48,11 @@
+ MCL_INCLUDE    ?=-I../maxpre/src
+ MCL_LIB        ?=-L../maxpre/src/lib -lmaxpre
+ 
++# Gurobi env
++GUROBI_HOME    ?= /opt/gurobi1303/linux64
++GUROBI_INCLUDE ?= -I$(GUROBI_HOME)/include
++GUROBI_LIB     ?= -L$(GUROBI_HOME)/lib -lgurobi_c++ -lgurobi130
++
+ ## Write Configuration  ###########################################################################
+ 
+ config:
+@@ -89,8 +94,8 @@
+ SOMINOR=5
+ SORELEASE?=.4#   Declare empty to leave out from library file name.
+ 
+-MINISATP_CXXFLAGS = -IADTs -include Global.h -include Main.h -D_FILE_OFFSET_BITS=64 -D __STDC_LIMIT_MACROS -Wall -Wno-parentheses -Wextra  $(MCL_INCLUDE) $(MINISAT_INCLUDE)
+-MINISATP_LDFLAGS  = -Wall  $(MCL_LIB) $(MINISAT_LIB) -lz -lgmp
++MINISATP_CXXFLAGS = -IADTs -include Global.h -include Main.h -D_FILE_OFFSET_BITS=64 -D __STDC_LIMIT_MACROS -Wall -Wno-parentheses -Wextra  $(MCL_INCLUDE) $(MINISAT_INCLUDE) $(GUROBI_INCLUDE)
++MINISATP_LDFLAGS  = -Wall  $(MCL_LIB) $(MINISAT_LIB) $(GUROBI_LIB) -lz -lgmp
+ 
+ ifeq ($(VERB),)
+ ECHO=@
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/MsSolver.cc uwrmaxsat/MsSolver.cc
+--- uwrmaxsat/MsSolver.cc	2024-05-27 10:23:16.000000000 +0900
++++ uwrmaxsat/MsSolver.cc	2026-12-08 14:38:05.000000000 +0900
+@@ -21,9 +21,14 @@
+ 
+ #include <unistd.h>
+ #include <signal.h>
++#include <iostream>
++using namespace std;
++
+ #include "System.h"
+ #include "Sort.h"
+ #include "Debug.h"
++#include "PPDSP_utils.h"
++#include <cstdlib>
+ 
+ #ifdef USE_SCIP
+ #include <atomic>
+@@ -207,7 +212,7 @@
+ {
+     assert(sorted_assump_Cs.size() == sum_sorted_soft_cls.size());
+ 
+-    int m = max(1, sum_sorted_soft_cls.size() - 10);
++    int m = std::max(1, sum_sorted_soft_cls.size() - 10);
+     if (m < 10) m = 1;
+     for (int i = sum_sorted_soft_cls.size() - 1; i >= m; i--)
+         if (sorted_assump_Cs[i] > sorted_assump_Cs[i-1] + 1 || 
+@@ -228,7 +233,7 @@
+     weight_t  max_assump_Cs = 0;
+     while (sorted_assump_Cs.size() > 0 && sorted_assump_Cs.last() > lower_bound) {
+         max_assump_Cs = sorted_assump_Cs.last(); sorted_assump_Cs.pop();
+-        weight_t bound = max(lower_bound, max_assump_Cs - max(weight_t(1),max_assump_Cs/8));
++        weight_t bound = std::max(lower_bound, max_assump_Cs - std::max(weight_t(1),max_assump_Cs/8));
+         while (sorted_assump_Cs.size() > 0 && sorted_assump_Cs.last() >= bound && !multi_level_opt[sorted_assump_Cs.size()]) 
+             max_assump_Cs = sorted_assump_Cs.last(), sorted_assump_Cs.pop(); 
+         int start = top_for_strat - 1, in_global_assumps = 0;
+@@ -261,13 +266,13 @@
+             break;
+         } else top_for_strat = start;
+     }
+-    return max(max_assump_Cs, lower_bound);
++    return std::max(max_assump_Cs, lower_bound);
+ }
+ 
+ void MsSolver::harden_soft_cls(Minisat::vec<Lit>& assump_ps, vec<Int>& assump_Cs, vec<weight_t>& sorted_assump_Cs, IntLitQueue& delayed_assump, Int& delayed_assump_sum)
+ {
+     int cnt_unit = 0, cnt_assump = 0, sz = 0;
+-    Int UB = (!scip_foundUB ? UB_goalvalue : min(UB_goalvalue, scip_UB)), Ibound = UB - LB_goalvalue, WMAX = Int(WEIGHT_MAX);
++    Int UB = (!scip_foundUB ? UB_goalvalue : std::min(UB_goalvalue, scip_UB)), Ibound = UB - LB_goalvalue, WMAX = Int(WEIGHT_MAX);
+     weight_t       wbound = (Ibound >= WMAX ? WEIGHT_MAX : toweight(Ibound));
+     weight_t ub_goalvalue = (UB >= WMAX ? WEIGHT_MAX : toweight(UB - fixed_goalval));
+     for (int i = top_for_hard - 1; i >= 0 && soft_cls[i].fst > wbound; i--) { // hardening soft clauses with weights > the current goal interval length 
+@@ -339,17 +344,82 @@
+ 
+ lbool MsSolver::satSolveLimited(Minisat::vec<Lit> &assump_ps)
+ {
+-      if (ipamir_used) {
+-          for (int i = 0; i < global_assumptions.size(); i++) assump_ps.push(global_assumptions[i]);
+-          for (int i = 0; i < harden_assump.size(); i++)      assump_ps.push (harden_assump[i]);
+-      }
+-      lbool status = sat_solver.solveLimited(assump_ps);
++    // ====================================================================
++    // MODE 1: Assumption (Hard Lock) - Use this for Asm-Uni / Asm-Cpx
++    // ====================================================================
++    /*
++    // Inject PPDSP assumptions as hard constraints
++    for (int i = 0; i < ppdsp_assumps.size(); i++)
++        assump_ps.push(ppdsp_assumps[i]);
++    */
++
++    // ====================================================================
++    // MODE 2: Polarity (Phase-guided) - Use this for PhG-Uni / PhG-Cpx
++    // ====================================================================
++    // /*
++    // Inject PPDSP assumptions as soft polarities
++    for (int i = 0; i < ppdsp_assumps.size(); i++) {
++        Lit p = ppdsp_assumps[i];
++        
++        // Lit polarity: sign() method is used to check the polarity of a literal. 
++        // sign(p) returns true if p is negated, and false if p is a positive literal.
++        // We want the polarity to exactly match the sign.
++        bool dir = sign(p);
++
++        // setPolarity will tell the underlying SAT Solver: "When you decide to branch on var(p), please prefer dir"
++        sat_solver.setPolarity(var(p), LBOOL(dir));
++    }
++    // */
++    // ====================================================================
++
++
++    if (ipamir_used) {
++        for (int i = 0; i < global_assumptions.size(); i++) assump_ps.push(global_assumptions[i]);
++        for (int i = 0; i < harden_assump.size(); i++)      assump_ps.push (harden_assump[i]);
++    }
++    
++    // ===== (Begin) Timeout during satSolveLimited slice =====
++    lbool status = l_Undef;
++    
++    // Setting the slice size for conflict budget (the smaller, the more frequent checks)
++    const int64_t CONFLICT_BUDGET_SLICE = 10000; 
++
++    while (status == l_Undef) {
++        // A. Check for timeout at the beginning of each slice
++        if (PPDSP_timeout()) {
++            if (!asynch_interrupt) {
++                 printf("c [UWrMaxSAT] Timeout reached inside slice loop. Stopping.\n");
++            }
++            asynch_interrupt = true;
++            break;
++        }
++        if (asynch_interrupt) break;
++        // B. Set a "limited to this slice" budget for the solver
++        sat_solver.setConfBudget(CONFLICT_BUDGET_SLICE);
++        // C. Solver will be limited to CONFLICT_BUDGET_SLICE conflicts
++        status = sat_solver.solveLimited(assump_ps);
++        // D. Make sure budgets are cleared if we break out due to timeout, to avoid affecting subsequent logic
++        sat_solver.budgetOff();
++    }
++    // ===== (End) Timeout during satSolveLimited slice =====
++
++    if (ipamir_used) {
++        if (harden_assump.size() > 0)      assump_ps.shrink(harden_assump.size());
++        if (global_assumptions.size() > 0) assump_ps.shrink(global_assumptions.size());
++    }
++
++    // ====================================================================
++    // CLEANUP FOR MODE 1 ONLY
++    // If you are using MODE 1 (Assumption), this MUST be active.
++    // If you are using MODE 2 (Polarity), you should comment this out.
++    // ====================================================================
++    /*
++    // Remove PPDSP assumptions after solving
++    if (ppdsp_assumps.size() > 0)
++        assump_ps.shrink(ppdsp_assumps.size());
++    */
+ 
+-      if (ipamir_used) {
+-          if (harden_assump.size() > 0)      assump_ps.shrink(harden_assump.size());
+-          if (global_assumptions.size() > 0) assump_ps.shrink(global_assumptions.size());
+-      }
+-      return status;
++    return status;
+ }
+ 
+ void reset_soft_cls(vec<Pair<weight_t,Minisat::vec<Lit>*>> &soft_cls, vec<Pair<weight_t,Minisat::vec<Lit>*>> &fixed_soft_cls, vec<Pair<weight_t, Lit> > &modified_soft_cls, weight_t goal_gcd)
+@@ -401,6 +471,19 @@
+         return false;
+ }
+ 
++// ===== [PPDSP-LB] read-only lower-bound logging (wall clock, throttled to 10 s; force=true prints the final value) =====
++static void ppdsp_print_lb(const Int& lb, weight_t gcd, bool force)
++{
++    static double last_t = -1e18;
++    static Int last_lb = Int_MIN;
++    if (lb == Int_MIN) return;
++    double t = PPDSP_elapsed();
++    if (!force && (lb == last_lb || t - last_t < 10.0)) return;
++    char *str = toString(lb * gcd);              // same scaling and offset as "Found solution" (best_goalvalue * goal_gcd)
++    printf("c [PPDSP-LB] %.2f %s\n", t, str); fflush(stdout); xfree(str);
++    last_t = t; last_lb = lb;
++}
++
+ void MsSolver::maxsat_solve(solve_Command cmd)
+ {
+     if (!okay() || nVars() == 0) {
+@@ -446,7 +529,102 @@
+             assump_ps.push(assump_lit);
+         }
+         if (opt_verbosity >= 1 && soft_cls.size() == 0) sat_solver.printVarsCls();
++        // ===== [PPDSP-FIX] start the wall-clock limit BEFORE the first SAT call =====
++        PPDSP_startTimer();
++        printf("c Start timer (tic-tac ...)\n");
++        // ===== [PPDSP-FIX] freeze all x/y/nu variables so that SatELite never eliminates variables used by CEGAR cuts =====
++        if (ppdsp_instance != nullptr && !(getenv("PPDSP_FREEZE") != nullptr && atoi(getenv("PPDSP_FREEZE")) == 0)) { // default ON; PPDSP_FREEZE=0 disables
++            long nfrozen = 0;
++            // iterate the actual x/y index tables (variable IDs below the first x are unused holes)
++            for (const auto &a : ppdsp_instance->xVarList)
++                for (const auto &b : a)
++                    for (int vid : b)
++                        if (vid > 0 && vid - 1 < sat_solver.nVars()) { sat_solver.setFrozen(vid - 1, true); nfrozen++; }
++            for (const auto &a : ppdsp_instance->yVarList)
++                for (int vid : a)
++                    if (vid > 0 && vid - 1 < sat_solver.nVars()) { sat_solver.setFrozen(vid - 1, true); nfrozen++; }
++            for (const auto &a : ppdsp_instance->nuVarList)
++                for (const auto &b : a)
++                    for (int vid : b)
++                        if (vid > 0 && vid - 1 < sat_solver.nVars()) { sat_solver.setFrozen(vid - 1, true); nfrozen++; }
++            printf("c [PPDSP-FIX] frozen %ld x/y/nu variables before first solve\n", nfrozen);
++        }
+         lbool status = satSolveLimited(assump_ps);
++        // ===== [PPDSP-FIX2] capacity-check the FIRST model too (it can set best_goalvalue / UB_goalvalue) =====
++        // Same check and same cuts as the main-loop CEGAR block below; re-solve until the first model is
++        // capacity-feasible, the formula becomes UNSAT, or the time limit is hit (satSolveLimited -> l_Undef).
++        if (ppdsp_instance != nullptr) {
++            int n_resolve = 0; long n_cuts0 = 0;
++            while (status == l_True) {
++                std::vector<int> fullModel; fullModel.reserve(pb_n_vars);
++                for (Var x = 0; x < pb_n_vars; x++)
++                    if (sat_solver.modelValue(x) == l_True) fullModel.push_back(x+1);
++                std::vector<int> xyModel;
++                PPDSP_utils::extractXYModel(ppdsp_instance, fullModel, xyModel);
++                std::vector<std::vector<std::pair<int,int>>> vehRoutes;
++                std::vector<std::vector<int>> vehReqs;
++                PPDSP_utils::decodeModel(ppdsp_instance, xyModel, vehRoutes, vehReqs);
++                bool violated = false;
++                for (int t = 0; t < ppdsp_instance->lenOfVehicle; t++) {
++                    std::vector<std::vector<Minisat::Lit>> learnt_clauses;
++                    if (PPDSP_utils::checkOverload(ppdsp_instance, t, vehRoutes[t], vehReqs[t], learnt_clauses, true)) {
++                        violated = true;
++                        for (const auto& std_clause : learnt_clauses) {
++                            Minisat::vec<Minisat::Lit> minisat_clause;
++                            for (const auto& lit : std_clause) minisat_clause.push(lit);
++                            sat_solver.addClause(minisat_clause); n_cuts0++;
++                        }
++                    }
++                }
++                if (!violated) break;
++                n_resolve++;
++                status = satSolveLimited(assump_ps);
++            }
++            printf("c [PPDSP-FIX2] first model capacity check: %s after %d re-solve(s), %ld cut(s)\n",
++                   status == l_True ? "feasible" : (status == l_False ? "UNSAT" : "undecided(timeout)"), n_resolve, n_cuts0);
++        }
++        // ============= [PPDSP-DEBUG] variable-elimination audit (begin) =============
++        if (ppdsp_instance != nullptr) {
++            long nu_tot = 0, nu_el = 0, xy_tot = 0, xy_el = 0;
++            for (const auto &a : ppdsp_instance->nuVarList)
++                for (const auto &b : a)
++                    for (int vid : b)
++                        if (vid > 0 && vid - 1 < sat_solver.nVars()) {
++                            nu_tot++; if (sat_solver.isEliminated(vid - 1)) nu_el++; }
++            for (const auto &a : ppdsp_instance->xVarList)
++                for (const auto &b : a)
++                    for (int vid : b)
++                        if (vid > 0 && vid - 1 < sat_solver.nVars()) {
++                            xy_tot++; if (sat_solver.isEliminated(vid - 1)) xy_el++; }
++            for (const auto &a : ppdsp_instance->yVarList)
++                for (int vid : a)
++                    if (vid > 0 && vid - 1 < sat_solver.nVars()) {
++                        xy_tot++; if (sat_solver.isEliminated(vid - 1)) xy_el++; }
++            printf("c [PPDSP-DEBUG] after first solve: nu eliminated %ld / %ld, x/y eliminated %ld / %ld\n",
++                   nu_el, nu_tot, xy_el, xy_tot);
++        }
++        // ============= [PPDSP-DEBUG] variable-elimination audit (end) =============
++        // ============= ASSUMPTION EARLY STOP (debug) =============
++        printf("c ");
++        if (ppdsp_assumps.size() > 0) {
++            if (status == l_False) {
++                if (!ipamir_used){
++                    printf("s UNSATISFIABLE (under assumptions)\n");
++                }
++                // ==== Print assumption UNSAT core ====
++                const COMinisatPS::vec<COMinisatPS::Lit>& confl = sat_solver.conflict;
++                printf("c ===== CONFLICT CLAUSE =====\nc ");
++                for (int i = 0; i < confl.size(); i++) {
++                    int v = COMinisatPS::var(confl[i]);
++                    int signbit = COMinisatPS::sign(confl[i]);
++                    int litID = (signbit ? -(v + 1) : (v + 1));
++                    printf("%d ", litID);
++                }
++                printf("0\n");
++                exit(0);
++            }
++        }
++        // =========================================================
+         best_goalvalue = (status == l_True ? fixed_goalval : Int_MAX);
+         if (status == l_True) {
+             satisfied = true;
+@@ -636,6 +814,7 @@
+     if (psCs.size() > 0) max_input_lit = psCs.last().fst;
+     if (opt_minimization == 1 && opt_maxsat_prepr) 
+         preprocess_soft_cls(assump_ps, assump_Cs, max_assump_Cs, delayed_assump, delayed_assump_sum);
++    ppdsp_print_lb(LB_goalvalue, goal_gcd, false); // [PPDSP-LB]
+     if (opt_verbosity >= 1)
+         sat_solver.printVarsCls(goal_ps.size() > 0, &soft_cls, top_for_strat);
+ 
+@@ -671,6 +850,12 @@
+     lbool status;
+     do { // a loop to process GBMO splitting points
+     while (1) {
++      ppdsp_print_lb(LB_goalvalue, goal_gcd, false); // [PPDSP-LB] throttled
++      if (PPDSP_timeout()){
++        printf("c [UWrMaxSAT] Timeout reached.\n");
++        asynch_interrupt = true; // [PPDSP-FIX] a timeout is not a proof of optimality
++        break;
++      }
+ #ifdef USE_SCIP
+       if (scip_solver.must_be_started && cpuTime() >= start_solving_cpu + opt_scip_delay) {
+         scip_solver.must_be_started = false;
+@@ -764,6 +949,11 @@
+             if (!ipamir_used) reportf("\n");
+             sat_solver.addClause_(ban);
+         }else{
++            if (PPDSP_timeout()){
++                printf("c [UWrMaxSAT] Timeout reached.\n");
++                asynch_interrupt = true; // [PPDSP-FIX] a timeout is not a proof of optimality
++                break;
++            }
+             vec<bool> model;
+             Minisat::vec<Lit> soft_unsat;
+             for (Var x = 0; x < pb_n_vars; x++)
+@@ -773,8 +963,105 @@
+                 if (soft_cls[i].snd->size() > 1)
+                     model[var(soft_cls[i].snd->last())] = !sign(soft_cls[i].snd->last());
+             Int goalvalue = evalGoal(soft_cls, model, soft_unsat) + fixed_goalval;
++
++            // ================== PPDSP lazy clause generation ==================
++            if (ppdsp_instance != nullptr){
++                // Construct fullModel manually
++                std::vector<int> fullModel;
++                fullModel.reserve(pb_n_vars);
++
++                for (Var x = 0; x < pb_n_vars; x++){
++                    if (model[x]) fullModel.push_back(x+1);
++                }
++                
++                // fullModel : vector<int> from solver
++                std::vector<int> xyModel;
++                PPDSP_utils::extractXYModel(ppdsp_instance, fullModel, xyModel);
++
++                // decode
++                std::vector<std::vector<std::pair<int,int>>> vehRoutes;
++                std::vector<std::vector<int>> vehReqs;
++                PPDSP_utils::decodeModel(ppdsp_instance, xyModel, vehRoutes, vehReqs);
++
++                // check overload for all vehicles
++                bool violated = false;
++
++                for (int t=0; t < ppdsp_instance->lenOfVehicle; t++){
++                    bool use_broadcast = true;
++                    std::vector<std::vector<Minisat::Lit>> learnt_clauses;
++
++                    if (PPDSP_utils::checkOverload(
++                            ppdsp_instance,
++                            t,
++                            vehRoutes[t],
++                            vehReqs[t],
++                            learnt_clauses,
++                            use_broadcast //false
++                    )){
++                        violated = true;
++                        // if (opt_verbosity >= 1) cout << "[UWrMaxSAT] Vehicle " << t << " overload detected." << endl;
++
++                        // Iterate and add clauses to solver
++                        { // [PPDSP-DEBUG] count literals on eliminated variables in injected cuts
++                            static long dbg_cuts = 0, dbg_lits = 0, dbg_el_lits = 0, dbg_el_cuts = 0;
++                            for (const auto& std_clause : learnt_clauses) {
++                                bool any_el = false;
++                                for (const auto& lit : std_clause) {
++                                    dbg_lits++;
++                                    if (sat_solver.isEliminated(Minisat::var(lit))) { dbg_el_lits++; any_el = true; }
++                                }
++                                dbg_cuts++; if (any_el) dbg_el_cuts++;
++                            }
++                            if (dbg_cuts % 500 < (long)learnt_clauses.size() || dbg_cuts <= (long)learnt_clauses.size())
++                                printf("c [PPDSP-DEBUG] cuts %ld (with eliminated lits: %ld), lits %ld (on eliminated vars: %ld)\n",
++                                       dbg_cuts, dbg_el_cuts, dbg_lits, dbg_el_lits);
++                        }
++                        for (const auto& std_clause : learnt_clauses) {
++                            // Convert std::vector -> Minisat::vec for the solver API
++                            Minisat::vec<Minisat::Lit> minisat_clause;
++                            minisat_clause.capacity(std_clause.size());
++                            for (const auto& lit : std_clause) {
++                                minisat_clause.push(lit);
++                            }
++                            // Add to solver
++                            sat_solver.addClause(minisat_clause);
++                        }
++                        // REMOVED: break; // go back to SAT loop <-- Let it verify other vehicles too!
++                    }
++                    /* for debug: check time window constraints
++                    else {
++                        std::vector<std::vector<Minisat::Lit>> tw_learnt_clauses;
++                        if (PPDSP_utils::checkTimeWindow(
++                                ppdsp_instance, t, vehRoutes[t], vehReqs[t], tw_learnt_clauses, use_broadcast
++                        )){
++                            violated = true;
++                            // detect Farkas Ray and generate combinatorial Benders cut
++                            for (const auto& std_clause : tw_learnt_clauses) {
++                                Minisat::vec<Minisat::Lit> minisat_clause;
++                                minisat_clause.capacity(std_clause.size());
++                                for (const auto& lit : std_clause) {
++                                    minisat_clause.push(lit);
++                                }
++                                sat_solver.addClause(minisat_clause);
++                            }
++                        }
++                    }
++                    */
++                }
++
++                // If overloaded → continue (do not update best model!)
++                if (violated){
++                    continue;    // Go to next SAT solving iteration
++                }
++
++                // Otherwise ~ feasible under capacity
++                // Here you can update best/max model
++            }
++            // ================== PPDSP lazy clause generation ==================
++
+             extern bool opt_satisfiable_out;
+             if (goalvalue < best_goalvalue || opt_output_top > 0 && goalvalue == best_goalvalue) {
++                printf("c [Elapsed time] %.2f s\n", PPDSP_elapsed()); // [PPDSP-FIX] wall clock, same origin as the time limit
+                 {
+ #ifdef USE_SCIP
+                     std::lock_guard<std::mutex> lck(optsol_mtx);
+@@ -890,8 +1177,8 @@
+             } else {
+                 assump_lit = assump_lit == lit_Undef || !use_base_assump ?
+                     mkLit(sat_solver.newVar(VAR_UPOL, !opt_branch_pbvars)) : assump_lit;
+-                Int lb = (scip_foundLB ? max(LB_goalvalue, scip_LB) : LB_goalvalue), 
+-                    ub = (scip_foundUB ? min(best_goalvalue, scip_UB) : best_goalvalue);
++                Int lb = (scip_foundLB ? std::max(LB_goalvalue, scip_LB) : LB_goalvalue), 
++                    ub = (scip_foundUB ? std::min(best_goalvalue, scip_UB) : best_goalvalue);
+                 try_lessthan = (lb*(100-opt_bin_percent) + ub*(opt_bin_percent))/100;
+             }
+             Int goal_diff = harden_goalval+fixed_goalval + gbmo_goalval;
+@@ -1026,8 +1313,8 @@
+ 	} else {
+             assump_lit = assump_lit == lit_Undef || !use_base_assump ?
+                 mkLit(sat_solver.newVar(VAR_UPOL, !opt_branch_pbvars)) : assump_lit;
+-            Int lb = (scip_foundLB ? max(LB_goalvalue, scip_LB) : LB_goalvalue), 
+-                ub = (scip_foundUB ? min(best_goalvalue, scip_UB) : best_goalvalue);
++            Int lb = (scip_foundLB ? std::max(LB_goalvalue, scip_LB) : LB_goalvalue), 
++                ub = (scip_foundUB ? std::min(best_goalvalue, scip_UB) : best_goalvalue);
+             try_lessthan = (lb*(100-opt_bin_percent) + ub*(opt_bin_percent))/100;
+ 	}
+         if (!addConstr(goal_ps, goal_Cs, try_lessthan - goal_diff, -2, assump_lit))
+@@ -1194,6 +1481,7 @@
+         }
+       }         
+     } // END OF LOOP: while(1)
++      if (asynch_interrupt) break; // [PPDSP-FIX] do not continue with further GBMO subgoals after a timeout
+       if (gbmo_remain_goal_ps.size() == 0 || !satisfied) break;
+ 
+       try_lessthan = best_goalvalue - fixed_goalval - harden_goalval - gbmo_goalval;
+@@ -1229,6 +1517,7 @@
+     } while (1);
+ 
+     if (status == l_False && opt_output_top > 0) printf("v\n");
++    ppdsp_print_lb(LB_goalvalue, goal_gcd, true); // [PPDSP-LB] final value, printed BEFORE the goal_gcd rescaling below
+     if (goal_gcd != 1) {
+         if (best_goalvalue != Int_MAX) best_goalvalue *= goal_gcd;
+         if (LB_goalvalue   != Int_MIN) LB_goalvalue *= goal_gcd;
+@@ -1268,6 +1557,21 @@
+            }
+        }
+     }
++
++    // ===== (PPDSP) Force output of model (v line) =====
++    extern int opt_ppdsp_lastY;
++    if (satisfied && asynch_interrupt) {
++        printf("v");
++        int cutoff = (opt_ppdsp_lastY > 0) ? opt_ppdsp_lastY : pb_n_vars;
++        for (int i = 0; i < pb_n_vars; i++) {
++            if (i < best_model.size() && best_model[i] && (i + 1) <= cutoff) {
++                printf(" %d", i + 1);
++            }
++        }
++        printf("\n");
++    }
++    // ==================================================
++
+     if (opt_verbosity >= 1
+ #ifdef USE_SCIP
+             && opt_finder != OPT_SCIP 
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/MsSolver.h uwrmaxsat/MsSolver.h
+--- uwrmaxsat/MsSolver.h	2024-05-27 10:23:16.000000000 +0900
++++ uwrmaxsat/MsSolver.h	2026-12-08 14:38:05.000000000 +0900
+@@ -139,6 +139,8 @@
+     Lit                 max_input_lit;  // IMPAMIR: the maximal value of literals created during reading an instance
+     void *              termCallbackState;
+     int               (*termCallback)(void *state);
++    
++    Minisat::vec<Minisat::Lit> ppdsp_assumps; // PPDSP interface: assumption literals loaded from .asp file
+ 
+     void ipamir_reset(const vec<Lit>& assumptions) {
+         PbSolver::reset();
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/PPDSP_utils.cc uwrmaxsat/PPDSP_utils.cc
+--- uwrmaxsat/PPDSP_utils.cc	1970-01-01 09:00:00.000000000 +0900
++++ uwrmaxsat/PPDSP_utils.cc	2026-12-08 14:38:05.000000000 +0900
+@@ -0,0 +1,595 @@
++// PPDSP_utils.cc
++// Embedded CEGAR-based structural Lazy Clause Generation (LCG) callbacks for UWrMaxSat
++// (Algorithm 1, Section IV, Section V-D, Section VI-B3).
++
++#include "PPDSP_utils.h"
++#include <algorithm>
++#include <iostream>
++#include <cassert>
++#include <cstdlib>
++#include <cstdio>
++#include <chrono>
++#include <fstream>
++#include <sstream>
++#include <cstring>
++#include <string>
++#include "gurobi_c++.h"
++
++extern const char* opt_ppdsp_cut_type;
++
++using namespace std;
++
++double PPDSP_start_time = 0;
++double PPDSP_elapsed();
++int    PPDSP_time_limit = -1;
++
++// Construct inverse variable lookup table mapping propositional variable IDs to x^t_{od} and y^t_r (Section III-A)
++void PPDSP_utils::buildVarIndexMap(PPDSP_Instance* inst)
++{
++    inst->id2Var.clear();
++    // Binary routing variables x^t_{od}
++    for (int t=0; t < inst->lenOfVehicle; t++){
++        for (size_t o=0; o < inst->xVarList[t].size(); o++){
++            for (size_t d=0; d < inst->xVarList[t][o].size(); d++){
++                int vid = inst->xVarList[t][o][d];
++                inst->id2Var[vid] = VarInfo('x', t, o, d);
++            }
++        }
++    }
++    // Binary request assignment variables y^t_r
++    for (int r=0; r < inst->lenOfRequest; r++){
++        for (int t=0; t < inst->lenOfVehicle; t++){
++            int vid = inst->yVarList[r][t];
++            inst->id2Var[vid] = VarInfo('y', r, t, -1);
++        }
++    }
++}
++
++// Filter propositional truth assignment to retain positive routing and selection literals (x^t_{od}, y^t_r)
++void PPDSP_utils::extractXYModel(
++    PPDSP_Instance* inst,
++    const std::vector<int>& fullModel,
++    std::vector<int>& xyModel
++){
++    xyModel.clear();
++    int maxY = inst->getLastYVarID();
++    for (int lit : fullModel){
++        if (lit > 0 && lit <= maxY)
++            xyModel.push_back(lit);
++    }
++}
++
++// Reconstruct candidate vehicle routes R^t and selected request sets S from a truth assignment (Section IV-A)
++void PPDSP_utils::decodeModel(
++    PPDSP_Instance* inst,
++    const std::vector<int>& xyModel,
++    std::vector<std::vector<std::pair<int,int>>>& vehRoutes,
++    std::vector<std::vector<int>>& vehReqs
++){
++    vehRoutes.assign(inst->lenOfVehicle, {});
++    vehReqs.assign(inst->lenOfVehicle, {});
++
++    if (inst->id2Var.empty())
++        buildVarIndexMap(inst);
++
++    // Extract active arcs (o, d) and assigned requests r for each vehicle t in T
++    for (int vid : xyModel){
++        std::unordered_map<int,VarInfo>::const_iterator it = inst->id2Var.find(vid);
++        if (it == inst->id2Var.end()) continue;
++
++        const VarInfo &info = it->second;
++
++        if (info.type == 'x'){
++            int t = info.a;
++            int o = info.b;
++            int d = info.c;
++            if (o != d)
++                vehRoutes[t].push_back(std::make_pair(o,d));
++        }
++        else if (info.type == 'y'){
++            int r = info.a;
++            int t = info.b;
++            vehReqs[t].push_back(r);
++        }
++    }
++
++    // Reconstruct ordered arc sequence R^t originating from the depot (index lenOfLocation)
++    int depot = inst->lenOfLocation;
++    for (int t=0; t<inst->lenOfVehicle; t++){
++        std::vector<std::pair<int,int> > &edges = vehRoutes[t];
++        if (edges.empty()) {
++            if (!vehReqs[t].empty()) {
++                std::cerr << "[UWrMaxSAT Error] Vehicle " << t
++                          << " has assigned requests but no active routing edges in decodeModel." << std::endl;
++                std::exit(1);
++            }
++            continue;
++        }
++
++        std::unordered_map<int,int> nxt;
++        for (size_t i = 0; i < edges.size(); i++)
++            nxt[edges[i].first] = edges[i].second;
++
++        std::vector<std::pair<int,int> > route;
++        int cur = depot;
++        while (nxt.count(cur)){
++            int d = nxt[cur];
++            route.push_back(std::make_pair(cur, d));
++            cur = d;
++            if (cur == depot) break;
++        }
++        if (route.size() != edges.size()) {
++            std::cerr << "[UWrMaxSAT Error] Disconnected subtour or degree violation on vehicle " << t
++                      << " in decodeModel (route size " << route.size()
++                      << " vs active edges " << edges.size() << ")." << std::endl;
++            std::exit(1);
++        }
++        if (route.empty() || route.back().second != depot) {
++            std::cerr << "[UWrMaxSAT Error] Route on vehicle " << t
++                      << " does not return to the depot in decodeModel." << std::endl;
++            std::exit(1);
++        }
++        vehRoutes[t] = route;
++    }
++}
++
++// Sequential capacity evaluation, Minimal Conflict Set (MCS) extraction, and structural LCG clause generation
++// (Algorithm 1, Proposition 1, Section V-D1 Eq. (20), and Section V-D2 Eq. (21))
++bool PPDSP_utils::checkOverload(
++    PPDSP_Instance* inst,
++    int vehID,
++    const std::vector<std::pair<int,int>>& route,
++    const std::vector<int>& assigned_reqs,
++    std::vector<std::vector<Minisat::Lit>>& learnt_clauses,
++    bool enable_broadcast
++){
++    if (route.empty()) {
++        if (!assigned_reqs.empty()) {
++            std::cerr << "[UWrMaxSAT Error] Vehicle " << vehID
++                      << " has assigned requests but an empty route in checkOverload." << std::endl;
++            std::exit(1);
++        }
++        return false;
++    }
++
++    int capacity = inst->vehicleList[vehID][0];
++    int load = 0;
++
++    vector<int> req_size(inst->lenOfRequest);
++    vector<int> pickup(inst->lenOfRequest);
++    vector<int> drop(inst->lenOfRequest);
++
++    for (int r = 0; r < inst->lenOfRequest; r++){
++        req_size[r] = inst->requestList[r][1];
++        pickup[r]   = inst->requestList[r][2];
++        drop[r]     = inst->requestList[r][3];
++    }
++
++    vector<bool> onboard(inst->lenOfRequest, false);
++
++    // Simulate candidate route R^t and track accumulated load Gamma and onboard set S_onboard (Algorithm 1, Lines 2-12)
++    for (size_t k = 0; k < route.size(); k++){
++        int d = route[k].second;
++
++        // Update accumulated load Gamma and onboard request set S_onboard at destination node d
++        for (int r : assigned_reqs){
++            if (d == pickup[r] && d == drop[r]) {
++                continue;
++            }
++            else if (d == pickup[r]){
++                load += req_size[r];
++                onboard[r] = true;
++            }
++            else if (d == drop[r] && onboard[r]){
++                load -= req_size[r];
++                onboard[r] = false;
++            }
++        }
++
++        // Capacity violation Gamma > c detected at arc index k (Algorithm 1, Line 13)
++        if (load > capacity){
++            learnt_clauses.clear();
++
++            // 1. Collect active onboard requests S_onboard
++            vector<int> onboard_reqs;
++            for (int r : assigned_reqs)
++                if (onboard[r])
++                    onboard_reqs.push_back(r);
++
++            // 2. Sort S_onboard in descending order of demand q_r (Algorithm 1, Line 14; Proposition 1)
++            std::sort(onboard_reqs.begin(), onboard_reqs.end(),
++                [&](int a, int b){
++                    return req_size[a] > req_size[b];
++                }
++            );
++
++            // 3. Greedily accumulate requests into the Minimal Conflict Set (MCS) S_conflict until Gamma_sub > c (Algorithm 1, Lines 15-20)
++            vector<int> minimal_conflict;
++            int current_subset_load = 0;
++            for (int r : onboard_reqs) {
++                current_subset_load += req_size[r];
++                minimal_conflict.push_back(r);
++                if (current_subset_load > capacity) {
++                    break;
++                }
++            }
++
++            // 4. Broadcast generated conflict clauses across all homogeneous vehicles t' in T (Section IV-D; Algorithm 1, Lines 21-23)
++            const auto& group = inst->identicalVehicles[vehID];
++            const std::vector<int>* target_vehicles = nullptr;
++            std::vector<int> single_vehicle_group;
++
++            if (enable_broadcast) {
++                target_vehicles = &group;
++            } else {
++                single_vehicle_group.push_back(vehID);
++                target_vehicles = &single_vehicle_group;
++            }
++
++            // ========================================================
++            // Structural Lazy Clause Generation (Section V-D)
++            // ========================================================
++            if (opt_ppdsp_cut_type != nullptr && std::strcmp(opt_ppdsp_cut_type, "path") == 0) {
++                // ----------------------------------------------------
++                // Path-Based LCG (MaxSAT-path): Section V-D1, Eq. (20)
++                // bigvee_{r in S_conflict} ~y^t_r vee bigvee_{(i,j) in E_prefix} ~x^t_{ij}
++                // ----------------------------------------------------
++                for (int targetID : *target_vehicles) {
++                    std::vector<Minisat::Lit> clause;
++                    
++                    // Negated assignment literals ~y^t_r for r in S_conflict
++                    for (int r : minimal_conflict) {
++                        int vid = inst->yVarList[r][targetID];
++                        if (vid != 0) clause.push_back(~Minisat::mkLit(vid - 1));
++                    }
++                    
++                    // Negated routing arc literals ~x^t_{ij} for (i, j) in E_prefix
++                    for (size_t step = 0; step <= k; step++) {
++                        int src = route[step].first;
++                        int tgt = route[step].second;
++                        int x_vid = inst->xVarList[targetID][src][tgt];
++                        if (x_vid != 0) {
++                            clause.push_back(~Minisat::mkLit(x_vid - 1));
++                        }
++                    }
++
++                    std::sort(clause.begin(), clause.end());
++                    clause.erase(std::unique(clause.begin(), clause.end()), clause.end());
++                    learnt_clauses.push_back(std::move(clause));
++                }
++            } else {
++                // ----------------------------------------------------
++                // Order-Based LCG (MaxSAT-order): Section V-D2, Eq. (21), Theorems 2 & 3
++                // bigvee_{r in S_conflict} (~y^t_r vee ~nu^t_{f(r),eps} vee nu^t_{g(r),eps})
++                // for all t in T and eps in {0, ..., |V|-3}
++                // ----------------------------------------------------
++                for (int targetID : *target_vehicles) {
++                    // Positional index eps ranges from 0 to |V|-3 (where lenOfLocation = |V|-1, so max_p = lenOfLocation - 1 = |V|-2)
++                    int max_p = inst->lenOfLocation - 1; 
++
++                    for (int p = 0; p < max_p; p++) {
++                        std::vector<Minisat::Lit> clause;
++                        
++                        // a) Negated request assignment literals ~y^t_r for r in S_conflict
++                        for (int r : minimal_conflict) {
++                            int vid = inst->yVarList[r][targetID];
++                            if (vid != 0) clause.push_back(~Minisat::mkLit(vid - 1));
++                        }
++                        
++                        // b) Negated pickup order literals ~nu^t_{f(r),eps} for r in S_conflict
++                        for (int r : minimal_conflict) {
++                            int pickupNode = pickup[r];
++                            int nu_vid = inst->nuVarList[targetID][pickupNode][p];
++                            if (nu_vid != 0) {
++                                clause.push_back(~Minisat::mkLit(nu_vid - 1));
++                            }
++                        }
++                        
++                        // c) Positive delivery order literals nu^t_{g(r),eps} for r in S_conflict
++                        for (int r : minimal_conflict) {
++                            int dropNode = drop[r];
++                            int nu_vid = inst->nuVarList[targetID][dropNode][p];
++                            if (nu_vid != 0) {
++                                clause.push_back(Minisat::mkLit(nu_vid - 1));
++                            }
++                        }
++                        
++                        std::sort(clause.begin(), clause.end());
++                        clause.erase(std::unique(clause.begin(), clause.end()), clause.end());
++                        
++                        learnt_clauses.push_back(std::move(clause));
++                    }
++                }
++            }
++            return true;
++        }
++    }
++    return false;
++}
++
++// Auxiliary LP subproblem evaluator for time-window feasibility via Farkas dual ray extraction
++bool PPDSP_utils::checkTimeWindow(
++    PPDSP_Instance* inst,
++    int vehID,
++    const std::vector<std::pair<int,int>>& route,
++    const std::vector<int>& assigned_reqs,
++    std::vector<std::vector<Minisat::Lit>>& learnt_clauses,
++    bool enable_broadcast
++){
++    if (route.empty()) return false;
++
++    try {
++        // 1. Initialize silent global Gurobi environment
++        static GRBEnv* env = nullptr;
++        if (env == nullptr) {
++            std::cout << "c [Debug] Initializing global Gurobi Environment for the first time..." << std::endl;
++            env = new GRBEnv(true);
++            env->set("LogFile", "");
++            env->set(GRB_IntParam_OutputFlag, 0);
++            env->start();
++        }
++        GRBModel model = GRBModel(*env);
++
++        // Enable Farkas dual ray extraction and disable dual presolve reductions
++        model.set(GRB_IntParam_InfUnbdInfo, 1);
++        model.set(GRB_IntParam_DualReductions, 0);
++
++        // 2. Convert directed arc sequence into an ordered node visitation sequence
++        std::vector<int> nodes;
++        nodes.push_back(route[0].first);
++        for (const auto& edge : route) {
++            nodes.push_back(edge.second);
++        }
++
++        // 3. Create continuous arrival time variables T_i for each visited node
++        std::vector<GRBVar> T(nodes.size());
++        for (size_t i = 0; i < nodes.size(); i++) {
++            T[i] = model.addVar(0.0, GRB_INFINITY, 0.0, GRB_CONTINUOUS, "T_" + std::to_string(i));
++        }
++
++        // 4. Map linear constraints to routing arcs (u, v) and assigned requests r for conflict cut generation
++        std::vector<std::pair<GRBConstr, std::pair<int,int>>> x_constrs; // Mapped to arc (u, v)
++        std::vector<std::pair<GRBConstr, int>> y_constrs;                // Mapped to request r
++
++        // 5. Traverse visited nodes to impose time-window bounds and temporal propagation constraints
++        for (size_t i = 0; i < nodes.size(); i++) {
++            int node = nodes[i];
++            int sum_service = 0;
++
++            // Identify all pickup and delivery operations occurring at the current physical location
++            for (int r : assigned_reqs) {
++                int pk = inst->requestList[r][2];
++                int dp = inst->requestList[r][3];
++                int p_s = inst->requestList[r][4];
++                int p_e = inst->requestList[r][5];
++                int p_l = inst->requestList[r][6];
++                int d_s = inst->requestList[r][7];
++                int d_e = inst->requestList[r][8];
++                int d_l = inst->requestList[r][9];
++
++                // Pickup operation time-window bounds
++                if (node == pk) {
++                    sum_service += p_s;
++                    y_constrs.push_back({model.addConstr(T[i] >= p_e), r});
++                    y_constrs.push_back({model.addConstr(T[i] <= p_l), r});
++                }
++                // Delivery operation time-window bounds
++                if (node == dp) {
++                    sum_service += d_s;
++                    y_constrs.push_back({model.addConstr(T[i] >= d_e), r});
++                    y_constrs.push_back({model.addConstr(T[i] <= d_l), r});
++                }
++            }
++
++            // Temporal propagation constraint along the traversed arc: T_i + sum_service + travel_time <= T_{i+1}
++            if (i < nodes.size() - 1) {
++                int nxt_node = nodes[i+1];
++                int travel_time = inst->locaList[node][nxt_node];
++                x_constrs.push_back({model.addConstr(T[i] + sum_service + travel_time <= T[i+1]), {node, nxt_node}});
++            }
++        }
++
++        std::cout << "c [Debug] Veh " << vehID << " building LP done. Nodes: " << nodes.size() << ". Optimizing... " << std::flush;
++        // 6. Solve the linear programming feasibility subproblem
++        model.optimize();
++        std::cout << "Done! Status: " << model.get(GRB_IntAttr_Status) << std::endl;
++
++        // 7. Extract Farkas proof of infeasibility to construct a combinatorial Benders conflict clause
++        if (model.get(GRB_IntAttr_Status) == GRB_INFEASIBLE) {
++            learnt_clauses.clear();
++
++            std::vector<int> single_vehicle_group = {vehID};
++            const std::vector<int>& target_vehicles = enable_broadcast ? inst->identicalVehicles[vehID] : single_vehicle_group;
++
++            for (int targetID : target_vehicles) {
++                std::vector<Minisat::Lit> clause;
++                
++                for (const auto& pair : x_constrs) {
++                    if (std::abs(pair.first.get(GRB_DoubleAttr_FarkasDual)) > 1e-5) {
++                        int x_var = inst->xVarList[targetID][pair.second.first][pair.second.second];
++                        if (x_var != 0) clause.push_back(~Minisat::mkLit(x_var - 1));
++                    }
++                }
++                
++                for (const auto& pair : y_constrs) {
++                    if (std::abs(pair.first.get(GRB_DoubleAttr_FarkasDual)) > 1e-5) {
++                        int y_var = inst->yVarList[pair.second][targetID];
++                        if (y_var != 0) clause.push_back(~Minisat::mkLit(y_var - 1));
++                    }
++                }
++
++                std::sort(clause.begin(), clause.end());
++                clause.erase(std::unique(clause.begin(), clause.end()), clause.end());
++
++                learnt_clauses.push_back(std::move(clause));
++            }
++            return true;
++        }
++    } catch(GRBException& e) {
++        std::cerr << "[Gurobi LP Error] " << e.getMessage() << std::endl;
++    }
++    return false; // Feasible schedule
++}
++
++// Parse instance metadata (.meta) exported by PPDSP_utils.export_meta (Section V-D, Section VI-B3)
++bool loadPPDSPInstance(const char* filename, PPDSP_Instance& inst)
++{
++    std::ifstream in(filename);
++    if (!in.good()) {
++        std::cerr << "[UWrMaxSAT] Cannot open meta file: " << filename << std::endl;
++        return false;
++    }
++
++    // Read header dimensions: |T| (lenOfVehicle), |R| (lenOfRequest), |V|-1 (lenOfLocation)
++    in >> inst.lenOfVehicle >> inst.lenOfRequest >> inst.lenOfLocation;
++
++    // Allocate variable index tables and instance parameter arrays
++    inst.xVarList.assign(inst.lenOfVehicle,
++                         std::vector<std::vector<int>>(inst.lenOfLocation+1,
++                                                       std::vector<int>(inst.lenOfLocation+1, 0)));
++    inst.yVarList.assign(inst.lenOfRequest,
++                         std::vector<int>(inst.lenOfVehicle, 0));
++    inst.nuVarList.assign(inst.lenOfVehicle,
++                          std::vector<std::vector<int>>(inst.lenOfLocation+1,
++                                                        std::vector<int>(inst.lenOfLocation+1, 0)));
++    inst.requestList.assign(inst.lenOfRequest,
++                            std::vector<int>(10, 0));
++    inst.vehicleList.assign(inst.lenOfVehicle,
++                            std::vector<int>(2, 0));
++    inst.locaList.assign(inst.lenOfLocation + 1,
++                         std::vector<int>(inst.lenOfLocation + 1, 0));
++    inst.identicalVehicles.assign(inst.lenOfVehicle, {});
++    for(int i=0; i<inst.lenOfVehicle; ++i) inst.identicalVehicles[i].push_back(i);
++
++    std::string tag;
++    std::string section = "";
++
++    while (in >> tag)
++    {
++        // Switch active metadata section header
++        if (tag == "#") {
++            in >> section; // Section identifier (e.g., xVarList, yVarList, nuVarList)
++
++            // Parse travel cost matrix l_{od} (locaList) if present
++            if (section == "locaList") {
++                for (int i = 0; i <= inst.lenOfLocation; ++i) {
++                    for (int j = 0; j <= inst.lenOfLocation; ++j) {
++                        in >> inst.locaList[i][j];
++                    }
++                }
++            }
++            continue;
++        }
++
++        // Parse entries for the active metadata section
++        if (section == "xVarList") {
++            int t = std::stoi(tag);
++            int o, d, vid;
++            in >> o >> d >> vid;
++            inst.xVarList[t][o][d] = vid;
++        }
++        else if (section == "yVarList") {
++            int r = std::stoi(tag);
++            int t, vid;
++            in >> t >> vid;
++            inst.yVarList[r][t] = vid;
++        }
++        else if (section == "nuVarList") {
++            int t = std::stoi(tag);
++            int d, eps, vid;
++            in >> d >> eps >> vid;
++            inst.nuVarList[t][d][eps] = vid;
++        }
++        else if (section == "requestList") {
++            int r = std::stoi(tag);
++            std::string line;
++            std::getline(in, line); 
++            std::stringstream ss(line);
++            int w = 0, q = 0, pk = 0, dp = 0;
++            int p_s = 0, p_e = 0, p_l = 0, d_s = 0, d_e = 0, d_l = 0;
++            if (ss >> w >> q >> pk >> dp) {
++                if (ss >> p_s) {
++                    ss >> p_e >> p_l >> d_s >> d_e >> d_l;
++                }
++            }
++            inst.requestList[r] = {w, q, pk, dp, p_s, p_e, p_l, d_s, d_e, d_l};
++        }
++        else if (section == "vehicleList") {
++            int t = std::stoi(tag);
++            double cap, cost;
++            in >> cap >> cost;
++            inst.vehicleList[t] = {(int)cap, (int)cost};
++        }
++        else if (section == "vehicleGroups") {
++            int count;
++            in >> count;
++            std::vector<int> groupMembers;
++            for(int k=0; k<count; ++k) {
++                int vid;
++                in >> vid;
++                groupMembers.push_back(vid);
++            }
++            // Register homogeneous vehicle symmetry group for cut broadcasting (Section IV-D)
++            for(int vid : groupMembers) {
++                inst.identicalVehicles[vid] = groupMembers;
++            }
++        }
++    }
++
++    return true;
++}
++
++// Load assumption literals from file into a Minisat literal vector
++bool loadAssumptionLits(const char* filename, Minisat::vec<Minisat::Lit>& out_assumps, int maxVarID)
++{
++    std::ifstream in(filename);
++    if (!in.good()){
++        std::cerr << "[UWrMaxSAT] Cannot open assumption file: " << filename << std::endl;
++        return false;
++    }
++    
++    std::string tok;
++    while (in >> tok){
++        // Parse signed integer literal (e.g., 12 or -45)
++        int lit = std::stoi(tok);
++        int v = std::abs(lit);
++
++        if (v < 1 || v > maxVarID){
++            std::cerr << "[UWrMaxSAT] WARNING: assumption literal "
++                      << lit << " out of range 1.." << maxVarID << std::endl;
++            continue;
++        }
++
++        Minisat::Lit L = Minisat::mkLit(v-1, lit < 0);
++        out_assumps.push(L);
++    }
++
++    std::cout << "[UWrMaxSAT] Loaded " << out_assumps.size()
++              << " assumption literals from " << filename << std::endl;
++
++    return true;
++}
++
++void PPDSP_setTimeLimit(int seconds) { PPDSP_time_limit = seconds; }
++
++void PPDSP_startTimer() {
++    PPDSP_start_time = std::chrono::duration<double>(
++        std::chrono::steady_clock::now().time_since_epoch()
++    ).count();
++}
++
++bool PPDSP_timeout() {
++    if (PPDSP_time_limit <= 0 || PPDSP_start_time <= 0) return false;
++    double now = std::chrono::duration<double>(
++        std::chrono::steady_clock::now().time_since_epoch()
++    ).count();
++    return (now - PPDSP_start_time) >= PPDSP_time_limit;
++}
++
++double PPDSP_elapsed() {
++    if (PPDSP_start_time <= 0) return 0.0;
++    double now = std::chrono::duration<double>(
++        std::chrono::steady_clock::now().time_since_epoch()
++    ).count();
++    return now - PPDSP_start_time;
++}
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/PPDSP_utils.h uwrmaxsat/PPDSP_utils.h
+--- uwrmaxsat/PPDSP_utils.h	1970-01-01 09:00:00.000000000 +0900
++++ uwrmaxsat/PPDSP_utils.h	2026-12-08 14:38:05.000000000 +0900
+@@ -0,0 +1,98 @@
++#ifndef PPDSP_UTILS_H
++#define PPDSP_UTILS_H
++
++#include <vector>
++#include <unordered_map>
++#include <utility>
++#include "PbSolver.h"
++#include <ctime>
++
++struct VarInfo {
++    char type;   // 'x' or 'y'
++    int  a;      // for 'x': vehicle t, for 'y': request r
++    int  b;      // for 'x': origin  o, for 'y': vehicle t
++    int  c;      // for 'x': dest    d, for 'y': unused (-1)
++
++    VarInfo() : type(0), a(0), b(0), c(0) {}
++    VarInfo(char ty, int a_, int b_, int c_) : type(ty), a(a_), b(b_), c(c_) {}
++};
++
++// forward declare your PPDSP problem class
++class PPDSP_Instance {
++public:
++    int lenOfVehicle;
++    int lenOfRequest;
++    int lenOfLocation;
++
++    std::vector<std::vector<std::vector<int>>> xVarList;     // [t][o][d]   = varID
++    std::vector<std::vector<int>> yVarList;                  // [r][t]      = varID
++    std::vector<std::vector<std::vector<int>>> nuVarList;    // [t][d][eps] = varID
++
++    std::vector<std::vector<int>> requestList;               // [r] = [profit, size, pickup, drop]
++    std::vector<std::vector<int>> vehicleList;               // [t] = [capacity, cost_coeff]
++
++    std::vector<std::vector<int>> locaList;                  // [o][d] = travel time
++
++    std::unordered_map<int, VarInfo> id2Var;                 // varID -> (x/y, indices)
++
++    std::vector<std::vector<int>> identicalVehicles;         // [i]: grouped by identical vehicle capacity
++
++    int getLastYVarID() const {
++        int r = lenOfRequest - 1;
++        int t = lenOfVehicle - 1;
++        return yVarList[r][t];
++    }
++};
++
++class PPDSP_utils {
++public:
++    static void buildVarIndexMap(PPDSP_Instance* inst);
++
++    static void extractXYModel(
++        PPDSP_Instance* inst,
++        const std::vector<int>& fullModel,
++        std::vector<int>& xyModel
++    );
++
++    static void decodeModel(
++        PPDSP_Instance* inst,
++        const std::vector<int>& xyModel,
++        std::vector<std::vector<std::pair<int,int>>>& vehRoutes,
++        std::vector<std::vector<int>>& vehReqs
++    );
++
++    static bool checkOverload(
++        PPDSP_Instance* inst,
++        int vehID,
++        const std::vector<std::pair<int,int>>& route,
++        const std::vector<int>& assigned_reqs,
++        std::vector<std::vector<Minisat::Lit>>& learnt_clauses,
++        bool enable_broadcast = false
++    );
++
++    static bool checkTimeWindow(
++        PPDSP_Instance* inst,
++        int vehID,
++        const std::vector<std::pair<int,int>>& route,
++        const std::vector<int>& assigned_reqs,
++        std::vector<std::vector<Minisat::Lit>>& learnt_clauses,
++        bool enable_broadcast = false
++    );
++};
++
++// Load PPDSP instance meta from text file
++bool loadPPDSPInstance(const char* filename, PPDSP_Instance& inst);
++
++// Load PPDSP assumption literals from text file
++bool loadAssumptionLits(const char* filename, Minisat::vec<Minisat::Lit>& out_assumps, int maxVarID);
++
++// Global variables for time management
++extern double PPDSP_start_time;
++extern int    PPDSP_time_limit;
++
++void PPDSP_setTimeLimit(int seconds);
++void PPDSP_startTimer();
++bool PPDSP_timeout();
++double PPDSP_elapsed(); // wall-clock seconds since PPDSP_startTimer()
++
++#endif
+diff -ruN '--exclude=*.o' '--exclude=*.d' '--exclude=*.a' '--exclude=build' '--exclude=Examples' '--exclude=README.md' uwrmaxsat/config.mk uwrmaxsat/config.mk
+--- uwrmaxsat/config.mk	1970-01-01 09:00:00.000000000 +0900
++++ uwrmaxsat/config.mk	2026-12-08 14:38:05.000000000 +0900
+@@ -0,0 +1,23 @@
++BUILD_DIR?=build
++MAXPRE?=-D MAXPRE
++USESCIP?=-D USE_SCIP -pthread
++BIGWEIGHTS?=#-D BIG_WEIGHTS
++MINISATP_RELSYM?=
++MINISATP_REL?=-std=c++11 -O3 -D NDEBUG -Wno-strict-aliasing -D COMINISATPS   $(MAXPRE) $(USESCIP) $(BIGWEIGHTS)
++MINISATP_DEB?=-std=c++11 -O0 -D DEBUG  -Wno-strict-aliasing -D COMINISATPS   $(MAXPRE) $(USESCIP) $(BIGWEIGHTS)
++MINISATP_PRF?=-std=c++11 -O3 -D NDEBUG -Wno-strict-aliasing -D COMINISATPS   $(MAXPRE) $(USESCIP) $(BIGWEIGHTS)
++MINISATP_FPIC?=-fpic
++MINISAT_INCLUDE?=-I/include -I/include/cominisatps -I../cominisatps
++MINISAT_LIB?=-L/lib -L../cominisatps/build/release/lib -lcominisatps $(USESCIP)
++ifneq ($(MAXPRE),)
++MCL_INCLUDE?=-I../maxpre/src
++MCL_LIB?=-L../maxpre/src/lib -lmaxpre
++else
++MCL_INCLUDE?=
++MCL_LIB?=
++endif
++ifneq ($(USESCIP),)
++MCL_INCLUDE+=-I../scipoptsuite-8.1.0/scip/src -I../scipoptsuite-8.1.0/build/scip
++MCL_LIB+=-L../scipoptsuite-8.1.0/build/lib -lscip -lsoplex-pic
++endif
++prefix?=
