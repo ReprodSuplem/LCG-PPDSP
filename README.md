@@ -21,7 +21,8 @@ Equation, algorithm, section and table numbers below refer to the revised manusc
 | `patches/uwrmaxsat_ppdsp.patch` | The same modifications as a patch against the unmodified `uwrmaxsat` directory | Sec. VI-B |
 | `tools/verification/` | Independent verifier, exhaustive enumerator, small-instance cross-check, log analysis | Sec. VI-D1, VI-D4, VI-D5 |
 | `tools/baselines/` | Eager capacity encoding (`ppdsp_swc.py`) and external refinement loop with RC2 (`ppdsp_rc2.py`, `ppdsp_cegar_py.py`) | Sec. VI-D7, Table VII |
-| `tools/qiu_lc/` | Reimplementation of the exact method of Qiu et al. (EJOR 2017) in our routing setting | Sec. VI-D7, Table VII |
+| `tools/qiu_lc/` | Adaptation of the exact method of Qiu et al. (EJOR 2017) to our model: branch and bound over the sequence of visited locations | Sec. VI-D7, Table VII |
+| `tools/qiu_twostage/` | The original two-stage method of Qiu et al. (route enumeration, then set packing) transferred to our model, with its results on the 27 instances | Sec. VI-D7, Table VII |
 | `tools/sensitivity/` | Instance variants and runs of the sensitivity study | Sec. VI-D8, Table VIII |
 
 ## Requirements
@@ -97,7 +98,7 @@ Environment variables:
 - `tools/verification/independent_verifier.py` checks a solution against the MIP model (1)–(9) without using any solver code: arcs in `E`, depot closure, degrees, no subtours, pickup before delivery, capacity, and the objective. It reads MaxSAT logs with their `.meta` files, MIP/CP-SAT route lines, or `.sol.json` files.
 - `tools/verification/exact_enumerator.py` computes optima of small instances by enumeration, independently of the solvers; `run_small_crosscheck_v3.py` truncates instances to 5–8 requests and compares the six methods with it (Section VI-D1). The 64 instances of Section VI-D1 use the default eight roots with `--m_values 5,6,7,8 --k_values 3,5 --time 300 --methods maxsat_order,maxsat_path,static,cpsat,eager_swc,qiu_lc` (build `tools/qiu_lc` first and pass `--qiu_lc_bin`).
 - `tools/verification/analyze_production.py` verifies all runs and extracts fleet statistics, times to target and the primal and dual trajectories. The results of Section VI were computed with it: MaxSAT dual bounds come from the time-stamped `c [PPDSP-LB]` lines, converted to profit bounds $W_{\text{rev}} - LB$. A MaxSAT model line consisting only of `v` is the empty solution (profit 0).
-- `tools/baselines/ppdsp_swc.py --help`, `tools/baselines/ppdsp_rc2.py --help`: the eager encoding and the external refinement loop of Table VII. `tools/qiu_lc`: build with `make`; usage is described at the top of `qiu_lc_ppdsp.cpp`.
+- `tools/baselines/ppdsp_swc.py --help`, `tools/baselines/ppdsp_rc2.py --help`: the eager encoding and the external refinement loop of Table VII. `tools/qiu_lc`: build with `make`; usage is described at the top of `qiu_lc_ppdsp.cpp`. `tools/qiu_twostage`: see its `README.md`.
 - `tools/sensitivity/run_sens.sh` (Section VI-D8, Table VIII): regenerates the eight roots of Section VI-D7 under five generator variants and runs MaxSAT-order and static (160 runs). It first checks that the generator reproduces the benchmark instances with the published setting.
 
 ## License
