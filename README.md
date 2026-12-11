@@ -14,8 +14,8 @@ Equation, algorithm, section and table numbers below refer to the revised manusc
 | `ppdsp_cpsat.py` | OR-Tools CP-SAT model | Sec. VI-B |
 | `ppdsp_maxsat.py` | Weighted partial MaxSAT encoding with order literals; writes the `.wcnf` and `.meta` files and calls the patched solver | Eqs. (12)–(21) |
 | `ppdsp_main.py` | Runs one instance with one configuration | Sec. VI-B |
-| `ppdsp_run_exp.py` | Generates all 222 instances and runs all 1776 configurations | Sec. VI |
-| `ppdsp_results.py` | Parses the `.out` logs into `ppdsp_results.csv` | Sec. VI-C |
+| `ppdsp_run_exp.py` | Generates the 222 instances and runs the eight configurations on each (1776 runs) | Sec. VI |
+| `ppdsp_results.py` | Parses the `.out` logs into a per-run summary (`ppdsp_results.csv`) | Sec. VI-C |
 | `make_latex_tables.py`, `make_supplementary.py`, `figDataClas.py`, `plot_gap.tex` | Tables, supplementary tables and Fig. 1 from `ppdsp_results.csv` | Sec. VI-D |
 | `UWrMaxSat-SCIP-MaxPre/` | Source tree of `UWrMaxSat` 1.6.0 (COMiniSatPS, MaxPre, SCIP) with our modifications; the refinement loop is in `code/uwrmaxsat/PPDSP_utils.cc` and `MsSolver.cc` | Alg. 1, Alg. 2, Eqs. (22)–(23) |
 | `patches/uwrmaxsat_ppdsp.patch` | The same modifications as a patch against the unmodified `uwrmaxsat` directory | Sec. VI-B |
@@ -26,9 +26,9 @@ Equation, algorithm, section and table numbers below refer to the revised manusc
 
 ## Requirements
 
-- Python 3.10 or later with the packages in `requirements.txt`. The reported runs used `gurobipy` 13.0.1, `ortools` 9.15 and `python-sat` 1.8.dev24.
+- Python 3.10 or later with the packages in `requirements.txt`. The reported runs used `gurobipy` 13.0.1, `ortools` 9.15 and `python-sat` 1.8.dev24; `requirements.txt` gives minimum versions.
 - A Gurobi license (for the MIP configurations).
-- To build the solver: `g++`, `make`, `cmake`, `zlib` and `gmp` development files, and the Gurobi C++ library. The patched `Makefile` links Gurobi from `GUROBI_HOME` (default `/opt/gurobi1303/linux64`); set `GUROBI_HOME` to your installation. The library is only linked: `PPDSP_utils.cc` contains a time-window check (`checkTimeWindow`) prepared for a future extension, whose call is commented out; no reported run uses Gurobi inside the MaxSAT solver.
+- To build the solver: `g++`, `make`, `cmake`, `zlib` and `gmp` development files, and the Gurobi C++ library. The patched `Makefile` links Gurobi from `GUROBI_HOME` (default `/opt/gurobi1303/linux64`, any Gurobi 13 installation works); set `GUROBI_HOME` to your installation. The library is only linked: `PPDSP_utils.cc` contains a time-window check (`checkTimeWindow`) prepared for a future extension, whose call is commented out; no reported run uses Gurobi inside the MaxSAT solver.
 
 ## Building the patched UWrMaxSat
 
@@ -38,13 +38,13 @@ cd UWrMaxSat-SCIP-MaxPre
 export PATH=$PWD/bin:$PATH     # ppdsp_maxsat.py calls `uwrmaxsat` unless PPDSP_MAXSAT_BIN is set
 ```
 
-To start instead from an unmodified copy of the same `UWrMaxSat-SCIP-MaxPre` package, apply the patch from its `code/` directory with `patch -p0 < patches/uwrmaxsat_ppdsp.patch`.
+To start instead from an unmodified copy of the same `UWrMaxSat-SCIP-MaxPre` package, apply the patch from its `code/` directory with `patch -p0 < /path/to/LCG-PPDSP/patches/uwrmaxsat_ppdsp.patch`.
 
 The modifications (Section VI-B and Algorithm 2) are:
 
 1. every model that the solver could adopt as an incumbent, including the first model, is decoded and checked by Algorithm 1; if a truck is overloaded, the clauses (22) or (23) are added for all trucks without restarting the solver, and the model is discarded;
 2. all variables `x`, `y` and `nu` are frozen against elimination by the preprocessor (setting `PPDSP_FREEZE=0` disables this; used only for the ablation of Section VI-D9);
-3. the time limit (`-ppdsp-time`) is measured as wall-clock time from program start, and a run that reaches it is never reported as optimal;
+3. the time limit (`-ppdsp-time`) is wall-clock time measured from the start of the search, after the formula has been read, and a run that reaches it is never reported as optimal;
 4. the current lower bound is logged with a time stamp (`c [PPDSP-LB]` lines).
 
 `ppdsp_maxsat.py` runs the solver as
@@ -82,7 +82,7 @@ python ppdsp_main.py sat   P-n22-k8 35 --knn 3 --cut_type order                 
 
 All runs use one thread. Each run writes a `.out` log; the MaxSAT runs also write `.wcnf` and `.meta` files.
 
-All 1776 runs: `python ppdsp_run_exp.py` (eight runs in parallel by default, `MAX_WORKERS`), then `python ppdsp_results.py`. With 3600 s per run this takes about ten days on one machine.
+All 1776 runs: `python ppdsp_run_exp.py` (eight runs in parallel by default, `MAX_WORKERS`), then `python ppdsp_results.py` for a per-run summary. With 3600 s per run this takes about ten days on one machine.
 
 Environment variables:
 
@@ -95,10 +95,10 @@ Environment variables:
 ## Verification and additional experiments
 
 - `tools/verification/independent_verifier.py` checks a solution against the MIP model (1)–(9) without using any solver code: arcs in `E`, depot closure, degrees, no subtours, pickup before delivery, capacity, and the objective. It reads MaxSAT logs with their `.meta` files, MIP/CP-SAT route lines, or `.sol.json` files.
-- `tools/verification/exact_enumerator.py` computes optima of small instances by enumeration, independently of the solvers; `run_small_crosscheck_v3.py` truncates instances to 5–8 requests and compares the six methods with it (Section VI-D1).
-- `tools/verification/analyze_production.py` verifies all runs, and extracts fleet statistics, times to target and the primal and dual trajectories.
+- `tools/verification/exact_enumerator.py` computes optima of small instances by enumeration, independently of the solvers; `run_small_crosscheck_v3.py` truncates instances to 5–8 requests and compares the six methods with it (Section VI-D1). The 64 instances of Section VI-D1 use the default eight roots with `--m_values 5,6,7,8 --k_values 3,5 --time 300 --methods maxsat_order,maxsat_path,static,cpsat,eager_swc,qiu_lc` (build `tools/qiu_lc` first and pass `--qiu_lc_bin`).
+- `tools/verification/analyze_production.py` verifies all runs and extracts fleet statistics, times to target and the primal and dual trajectories. The results of Section VI were computed with it: MaxSAT dual bounds come from the time-stamped `c [PPDSP-LB]` lines, converted to profit bounds $W_{\text{rev}} - LB$. A MaxSAT model line consisting only of `v` is the empty solution (profit 0).
 - `tools/baselines/ppdsp_swc.py --help`, `tools/baselines/ppdsp_rc2.py --help`: the eager encoding and the external refinement loop of Table VII. `tools/qiu_lc`: build with `make`; usage is described at the top of `qiu_lc_ppdsp.cpp`.
-- `tools/sensitivity/run_sens.sh`: regenerates the eight roots of Section VI-D7 under the five generator variants of Table VIII and runs MaxSAT-order and static (160 runs). It first checks that the generator reproduces the benchmark instances with the published setting.
+- `tools/sensitivity/run_sens.sh` (Section VI-D8, Table VIII): regenerates the eight roots of Section VI-D7 under five generator variants and runs MaxSAT-order and static (160 runs). It first checks that the generator reproduces the benchmark instances with the published setting.
 
 ## License
 
